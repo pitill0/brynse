@@ -658,7 +658,7 @@ class RippingRunner:
                     if retained_start_offset is not None:
                         spool.discard_before(retained_start_offset)
 
-                    if on_track_written is not None:
+                    if on_track_written is not None and not getattr(written, "recovered", False):
                         on_track_written(written)
 
                 if shadow_observer is not None:
@@ -717,7 +717,9 @@ class RippingRunner:
                         if retained_start_offset is not None:
                             spool.discard_before(retained_start_offset)
 
-                        if on_segment_written is not None:
+                        if on_segment_written is not None and not getattr(
+                            written_segment, "recovered", False
+                        ):
                             on_segment_written(written_segment)
 
             # A successful EOF or requested stop may leave an open track.

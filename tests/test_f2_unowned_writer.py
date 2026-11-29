@@ -259,3 +259,55 @@ def test_first_publication_includes_unowned_metadata_head(tmp_path: Path) -> Non
     assert service.calls[0][1:] == (0, 400)
     assert writer.retained_start_offset == 400
     writer._coverage_ledger.verify_complete(end_offset=400)
+
+
+@pytest.mark.parametrize("codec", ["mp3", "aac"])
+@pytest.mark.parametrize("failed_stem", ["Song A", "unowned-"])
+def test_remux_recovery_preserves_exact_bytes_and_advances(
+    tmp_path: Path,
+    codec: str,
+    failed_stem: str,
+) -> None:
+    from brynse.output import SegmentRemuxError
+
+    raw = bytes(range(250)) * 4
+
+    class RejectingOutput(RecordingOutputService):
+        def write_segment(self, *, byte_range, stem, **kwargs):
+            if stem.startswith(failed_stem):
+                raise SegmentRemuxError("injected remux rejection")
+            return super().write_segment(byte_range=byte_range, stem=stem, **kwargs)
+
+    writer = make_writer(RejectingOutput())
+    writer._source = SimpleNamespace(read=lambda start, end: raw[start:end])
+    writer._directory = tmp_path
+    writer._codec = codec
+    receipts = []
+    writer._on_publication_confirmed = receipts.append
+    written = writer.write_segment_transition(transition(400, 500))
+    assert writer.retained_start_offset == 500
+    ledger = writer.publication_coverage
+    assert ledger is not None
+    ledger.verify_complete(end_offset=500)
+    recovery = next(item for item in ledger.published if item.kind == "recovery")
+    assert recovery.path.suffix == ".bin"
+    assert recovery.path.read_bytes() == raw[recovery.start : recovery.end]
+    assert written.recovered == (failed_stem == "Song A")
+    assert receipts[0].outgoing_recovered == written.recovered
+    assert receipts[0].unowned_recovered == (failed_stem == "unowned-")
+
+
+def test_remux_recovery_failure_blocks_advancement(tmp_path: Path) -> None:
+    from brynse.output import SegmentRemuxError
+
+    class RejectingOutput(RecordingOutputService):
+        def write_segment(self, **kwargs):
+            raise SegmentRemuxError("injected rejection")
+
+    writer = make_writer(RejectingOutput())
+    writer._source = SimpleNamespace(read=lambda start, end: b"")
+    writer._directory = tmp_path
+    with pytest.raises(OSError, match="incomplete"):
+        writer.write_segment_transition(transition(400, 500))
+    assert writer.retained_start_offset == 100
+    assert writer.publication_coverage.covered_end == 100

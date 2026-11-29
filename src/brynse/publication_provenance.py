@@ -87,6 +87,11 @@ def publish_provenance(
         ),
     }
 
+    if receipt.outgoing_recovered:
+        record["outgoing_recovered"] = True
+    if receipt.unowned_recovered:
+        record["unowned_recovered"] = True
+
     end = unowned.end_offset if unowned is not None else outgoing.end_offset
     stem = f"brynse-provenance-{session_id}-{outgoing.start_offset:012d}-{end:012d}"
     return _publish_record(directory=directory, stem=stem, record=record)
@@ -110,6 +115,27 @@ def publish_terminal_audio(
     if start_offset < 0 or end_offset <= start_offset:
         raise ValueError("terminal audio range must be positive")
 
+    stem = f"brynse-terminal-audio-{session_id}-{start_offset:012d}-{end_offset:012d}"
+    return publish_recovery_audio(
+        source=source,
+        directory=directory,
+        stem=stem,
+        start_offset=start_offset,
+        end_offset=end_offset,
+    )
+
+
+def publish_recovery_audio(
+    *,
+    source: EncodedByteSource,
+    directory: Path,
+    stem: str,
+    start_offset: int,
+    end_offset: int,
+) -> Path:
+    """Publish exact source bytes, without claiming a finalized audio container."""
+    if start_offset < 0 or end_offset <= start_offset:
+        raise ValueError("recovery audio range must be positive")
     private_dir = ensure_private_recovery_directory(directory)
     fd, temporary = tempfile.mkstemp(
         prefix=".brynse-terminal-audio-",
@@ -131,7 +157,6 @@ def publish_terminal_audio(
         handle.flush()
         os.fsync(handle.fileno())
 
-    stem = f"brynse-terminal-audio-{session_id}-{start_offset:012d}-{end_offset:012d}"
     return publish_private_file(
         temp_path=temporary_path,
         directory=directory,

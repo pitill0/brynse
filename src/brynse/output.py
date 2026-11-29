@@ -229,6 +229,37 @@ class SegmentFinalizeError(RuntimeError):
     """Raised when an encoded segment cannot be finalized safely."""
 
 
+class SegmentRemuxError(SegmentFinalizeError):
+    """FFmpeg rejected the encoded segment or produced no output."""
+
+
+def _remux_failure(codec: str, returncode: int, error: str) -> SegmentFinalizeError:
+    """Recover only recognized input rejection; unknown process failures stay fatal."""
+    import re
+
+    lines = [
+        re.sub(r"^\[[^\]\n]+ @ 0x[0-9a-fA-F]+\]\s*", "", line.strip())
+        for line in error.splitlines()
+        if line.strip()
+    ]
+    input_rejection = False
+    for line in lines:
+        if line in (
+            "Failed to find two consecutive MPEG audio frames.",
+            "Error opening input: Invalid data found when processing input",
+            "pipe:0: Invalid data found when processing input",
+            "Error opening input files: Invalid data found when processing input",
+        ) or re.fullmatch(r"Invalid frame size \(\d+\): Could not seek to \d+\.", line):
+            input_rejection = True
+        elif line != "Error opening input file pipe:0.":
+            input_rejection = False
+            break
+    message = f"FFmpeg {codec} finalization failed with exit code {returncode}: {error}"
+    if returncode > 0 and input_rejection:
+        return SegmentRemuxError(message)
+    return SegmentFinalizeError(message)
+
+
 class Mp3SegmentFinalizer:
     """Remux MP3 bytes without transcoding to rebuild seek metadata."""
 
@@ -291,12 +322,10 @@ class Mp3SegmentFinalizer:
 
         if completed.returncode != 0:
             error = completed.stderr.decode("utf-8", errors="replace").strip()
-            raise SegmentFinalizeError(
-                f"FFmpeg MP3 finalization failed with exit code {completed.returncode}: {error}"
-            )
+            raise _remux_failure("MP3", completed.returncode, error)
 
         if not completed.stdout:
-            raise SegmentFinalizeError("FFmpeg MP3 finalization produced no output")
+            raise SegmentRemuxError("FFmpeg MP3 finalization produced no output")
 
         return completed.stdout
 
@@ -496,12 +525,10 @@ class Mp3SegmentFinalizer:
                     )
                     .strip()
                 )
-                raise SegmentFinalizeError(
-                    f"FFmpeg MP3 finalization failed with exit code {returncode}: {error}"
-                )
+                raise _remux_failure("MP3", returncode, error)
 
             if temp_path is None or temp_path.stat().st_size == 0:
-                raise SegmentFinalizeError("FFmpeg MP3 finalization produced no output")
+                raise SegmentRemuxError("FFmpeg MP3 finalization produced no output")
 
             os.replace(temp_path, output_path)
             replaced = True
@@ -598,12 +625,10 @@ class AacSegmentFinalizer:
 
         if completed.returncode != 0:
             error = completed.stderr.decode("utf-8", errors="replace").strip()
-            raise SegmentFinalizeError(
-                f"FFmpeg AAC finalization failed with exit code {completed.returncode}: {error}"
-            )
+            raise _remux_failure("AAC", completed.returncode, error)
 
         if not completed.stdout:
-            raise SegmentFinalizeError("FFmpeg AAC finalization produced no output")
+            raise SegmentRemuxError("FFmpeg AAC finalization produced no output")
 
         return completed.stdout
 
@@ -797,12 +822,10 @@ class AacSegmentFinalizer:
                     )
                     .strip()
                 )
-                raise SegmentFinalizeError(
-                    f"FFmpeg AAC finalization failed with exit code {returncode}: {error}"
-                )
+                raise _remux_failure("AAC", returncode, error)
 
             if temp_path.stat().st_size == 0:
-                raise SegmentFinalizeError("FFmpeg AAC finalization produced no output")
+                raise SegmentRemuxError("FFmpeg AAC finalization produced no output")
 
             with temp_path.open("r+b", buffering=0) as finalized_handle:
                 os.fsync(finalized_handle.fileno())
@@ -1030,7 +1053,7 @@ class SegmentOutputService:
                     )
 
                 if private_path.stat().st_size == 0:
-                    raise SegmentFinalizeError("streaming finalization produced no output")
+                    raise SegmentRemuxError("streaming finalization produced no output")
 
                 try:
                     with private_path.open("rb") as completed:

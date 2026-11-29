@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from collections.abc import Callable
@@ -19,9 +20,12 @@ from brynse.output import (
     EncodedByteSource,
     SegmentOutputService,
     SegmentRangePlanner,
+    SegmentRemuxError,
     create_safe_segment_output_service,
 )
 from brynse.publication_coverage import CoverageError, PublicationCoverageLedger, RetainedTail
+
+_LOG = logging.getLogger(__name__)
 
 _MULTI_SPACE = re.compile(r"\s+")
 _UNSAFE_PATH_CHARS = frozenset(chr(code) for code in (47, 92, 58, 42, 63, 34, 60, 62, 124))
@@ -43,6 +47,7 @@ class WrittenSegment:
 
     transition: SegmentTransition
     path: Path
+    recovered: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,7 @@ class WrittenTrack:
 
     transition: TrackTransition
     path: Path
+    recovered: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,8 @@ class PublicationReceipt:
     incoming_start: int
     unowned_range: SegmentByteRange | None = None
     unowned_path: Path | None = None
+    outgoing_recovered: bool = False
+    unowned_recovered: bool = False
 
 
 class SessionOutputWriter:
@@ -214,6 +222,40 @@ class SessionOutputWriter:
 
         return outgoing_end > current_start and incoming_start > current_start
 
+    def _write_or_recover(
+        self,
+        byte_range: SegmentByteRange,
+        stem: str,
+        *,
+        unowned: bool = False,
+    ) -> tuple[Path, bool]:
+        source = self._source if self._source is not None else self._ingestor.ring_buffer
+        try:
+            path = self._output_service.write_segment(
+                source=source,
+                byte_range=byte_range,
+                directory=self._directory,
+                stem=stem,
+                codec=self._codec,
+                **({"preserve_short_unowned": True} if unowned else {}),
+            )
+        except SegmentRemuxError as exc:
+            from brynse.publication_provenance import publish_recovery_audio
+
+            recovery_stem = (
+                f"brynse-recovery-{byte_range.start_offset:012d}-{byte_range.end_offset:012d}"
+            )
+            path = publish_recovery_audio(
+                source=source,
+                directory=self._directory,
+                stem=recovery_stem,
+                start_offset=byte_range.start_offset,
+                end_offset=byte_range.end_offset,
+            )
+            _LOG.warning("segment remux failed; recovered %s: %s", path.name, exc)
+            return path, True
+        return path, False
+
     def write_segment_transition(
         self,
         transition: SegmentTransition,
@@ -256,21 +298,15 @@ class SessionOutputWriter:
                 f"[{ledger.covered_end}, {plan.outgoing.start_offset})"
             )
 
-        path = self._output_service.write_segment(
-            source=self._source if self._source is not None else self._ingestor.ring_buffer,
-            byte_range=plan.outgoing,
-            directory=self._directory,
-            stem=safe_track_stem(
-                filename_title(
-                    transition.outgoing.label or "segment",
-                    self._metadata_order,
-                )
+        path, recovered = self._write_or_recover(
+            plan.outgoing,
+            safe_track_stem(
+                filename_title(transition.outgoing.label or "segment", self._metadata_order)
             ),
-            codec=self._codec,
         )
 
         ledger.record_published(
-            kind="track",
+            kind="recovery" if recovered else "track",
             start=plan.outgoing.start_offset,
             end=plan.outgoing.end_offset,
             path=path,
@@ -281,23 +317,21 @@ class SessionOutputWriter:
         )
 
         unowned_path: Path | None = None
+        unowned_recovered = False
         if plan.unowned is not None:
-            unowned_path = self._output_service.write_segment(
-                source=self._source if self._source is not None else self._ingestor.ring_buffer,
-                byte_range=plan.unowned,
-                directory=self._directory,
-                stem=(f"unowned-{plan.unowned.start_offset:012d}-{plan.unowned.end_offset:012d}"),
-                codec=self._codec,
-                preserve_short_unowned=True,
+            unowned_path, unowned_recovered = self._write_or_recover(
+                plan.unowned,
+                f"unowned-{plan.unowned.start_offset:012d}-{plan.unowned.end_offset:012d}",
+                unowned=True,
             )
             ledger.record_published(
-                kind="unowned",
+                kind="recovery" if unowned_recovered else "unowned",
                 start=plan.unowned.start_offset,
                 end=plan.unowned.end_offset,
                 path=unowned_path,
             )
             callback = getattr(self, "_on_unowned_written", None)
-            if callback is not None:
+            if callback is not None and not unowned_recovered:
                 callback(
                     WrittenUnownedRegion(
                         transition=transition,
@@ -325,6 +359,8 @@ class SessionOutputWriter:
                     incoming_start=plan.incoming.start_offset,
                     unowned_range=plan.unowned,
                     unowned_path=unowned_path,
+                    outgoing_recovered=recovered,
+                    unowned_recovered=unowned_recovered,
                 )
             )
 
@@ -342,6 +378,7 @@ class SessionOutputWriter:
         return WrittenSegment(
             transition=transition,
             path=path,
+            recovered=recovered,
         )
 
     def write_transition(self, transition: TrackTransition) -> WrittenTrack:
@@ -352,4 +389,5 @@ class SessionOutputWriter:
         return WrittenTrack(
             transition=transition,
             path=written.path,
+            recovered=written.recovered,
         )
