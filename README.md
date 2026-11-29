@@ -211,6 +211,32 @@ Codec detection can normally be left automatic by omitting `--codec`.
 See [`docs/examples/live-radio-track-ripping.md`](docs/examples/live-radio-track-ripping.md)
 for the complete workflow, behavior, and validation notes.
 
+### Recoverable radio segment finalization
+
+When the radio runner encounters a recognized FFmpeg input rejection,
+or successful finalization produces no output, it can preserve the
+original encoded segment as a `brynse-recovery-*.bin` artifact and
+continue recording.
+
+A recovery artifact is not a finalized or necessarily playable track.
+It is not emitted through the normal track, autonomous segment, or
+unowned audio publication callbacks.
+
+The transition provenance identifies recovered outgoing or unowned
+ranges through `outgoing_recovered` and `unowned_recovered`.
+The terminal coverage ledger records their disposition as `recovery`.
+
+Recovery must be durable and its provenance must be confirmed before
+the corresponding encoded spool data can be discarded. Unknown FFmpeg
+errors, process termination, timeouts, storage failures, and provenance
+failures remain fatal.
+
+This policy preserves encoded bytes without claiming correct acoustic
+attribution or repairing the rejected audio.
+
+See [radio remux recovery](docs/radio-remux-recovery.md) for the
+validation scope and experimental baseline.
+
 ## Recording storage requirements and recovery
 
 **Platform:** recording publication currently requires **Linux** with a mounted,

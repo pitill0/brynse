@@ -15,7 +15,7 @@ class CoverageError(RuntimeError):
     """A source byte has no valid disposition or an undeclared duplicate."""
 
 
-PublicationKind = Literal["track", "unowned"]
+PublicationKind = Literal["track", "unowned", "recovery"]
 
 
 @dataclass(frozen=True)
@@ -80,12 +80,12 @@ class PublicationCoverageLedger:
         declared_overlap: bool = False,
     ) -> None:
         """Record a confirmed publication, rejecting unexplained boundaries."""
-        if kind not in ("track", "unowned"):
+        if kind not in ("track", "unowned", "recovery"):
             raise ValueError("unknown publication kind")
         if start < 0 or end <= start:
             raise ValueError("published range must be positive")
-        if declared_overlap and kind != "track":
-            raise CoverageError("only tracks may declare an overlap")
+        if declared_overlap and kind not in ("track", "recovery"):
+            raise CoverageError("only tracks or recovered tracks may declare an overlap")
         if self._retained_tail is not None:
             raise CoverageError("publication after terminal tail declaration")
 
