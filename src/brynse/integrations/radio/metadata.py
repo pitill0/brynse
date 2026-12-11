@@ -32,6 +32,10 @@ class MetadataSemanticTracker:
     def current_title(self) -> str | None:
         return self._current.title if self._current is not None else None
 
+    @property
+    def current_reference_seconds(self) -> float | None:
+        return self._current.audio_time_seconds if self._current is not None else None
+
     def feed(
         self, event: TimedMetadataEvent
     ) -> tuple[tuple[MetadataSemanticDecision, ...], tuple[TrackCandidate, ...]]:

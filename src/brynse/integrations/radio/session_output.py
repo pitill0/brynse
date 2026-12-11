@@ -24,6 +24,7 @@ from brynse.output import (
     create_safe_segment_output_service,
 )
 from brynse.publication_coverage import CoverageError, PublicationCoverageLedger, RetainedTail
+from brynse.uncertain_padding import PADDING_ORIGIN
 
 _LOG = logging.getLogger(__name__)
 
@@ -118,6 +119,7 @@ class SessionOutputWriter:
             else None
         )
         self._pending_overlap_start: int | None = None
+        self._pending_padding_end: int | None = None
 
     @property
     def retained_start_offset(self) -> int | None:
@@ -228,37 +230,43 @@ class SessionOutputWriter:
         stem: str,
         *,
         unowned: bool = False,
+        recovery_only: bool = False,
     ) -> tuple[Path, bool]:
         source = self._source if self._source is not None else self._ingestor.ring_buffer
-        try:
-            path = self._output_service.write_segment(
-                source=source,
-                byte_range=byte_range,
-                directory=self._directory,
-                stem=stem,
-                codec=self._codec,
-                **({"preserve_short_unowned": True} if unowned else {}),
-            )
-        except SegmentRemuxError as exc:
-            from brynse.publication_provenance import publish_recovery_audio
+        if not recovery_only:
+            try:
+                path = self._output_service.write_segment(
+                    source=source,
+                    byte_range=byte_range,
+                    directory=self._directory,
+                    stem=stem,
+                    codec=self._codec,
+                    **({"preserve_short_unowned": True} if unowned else {}),
+                )
+            except SegmentRemuxError as exc:
+                _LOG.warning("segment remux failed: %s", exc)
+            else:
+                return path, False
+        from brynse.publication_provenance import publish_recovery_audio
 
-            recovery_stem = (
-                f"brynse-recovery-{byte_range.start_offset:012d}-{byte_range.end_offset:012d}"
-            )
-            path = publish_recovery_audio(
-                source=source,
-                directory=self._directory,
-                stem=recovery_stem,
-                start_offset=byte_range.start_offset,
-                end_offset=byte_range.end_offset,
-            )
-            _LOG.warning("segment remux failed; recovered %s: %s", path.name, exc)
-            return path, True
-        return path, False
+        recovery_stem = (
+            f"brynse-recovery-{byte_range.start_offset:012d}-{byte_range.end_offset:012d}"
+        )
+        path = publish_recovery_audio(
+            source=source,
+            directory=self._directory,
+            stem=recovery_stem,
+            start_offset=byte_range.start_offset,
+            end_offset=byte_range.end_offset,
+        )
+        _LOG.warning("segment recovered %s (padding guard=%s)", path.name, recovery_only)
+        return path, True
 
     def write_segment_transition(
         self,
         transition: SegmentTransition,
+        *,
+        recovery_only: bool = False,
     ) -> WrittenSegment:
         frames = self._ingestor.timeline.frames
         if not frames:
@@ -277,7 +285,10 @@ class SessionOutputWriter:
 
         crossfade_options = (
             {"crossfade_unowned": True}
-            if transition.boundary.split.kind is SplitKind.CROSSFADE
+            if (
+                transition.boundary.split.kind is SplitKind.CROSSFADE
+                and getattr(transition.boundary, "decision_origin", None) != PADDING_ORIGIN
+            )
             else {}
         )
         plan = self._range_planner.plan(
@@ -298,11 +309,32 @@ class SessionOutputWriter:
                 f"[{ledger.covered_end}, {plan.outgoing.start_offset})"
             )
 
+        # Earlier uncertainty padding can extend past one or more short
+        # titles. Only that explicitly retained interval authorizes a
+        # contained publication (or an overlapping unowned publication).
+        covered_before = ledger.covered_end
+        pending_padding_end = getattr(self, "_pending_padding_end", None)
+        authorized_padding = (
+            pending_padding_end == covered_before
+            and plan.outgoing.start_offset < covered_before
+            and plan.outgoing.start_offset == getattr(self, "_pending_overlap_start", None)
+        )
+        padding_start = (
+            plan.incoming.start_offset
+            if (
+                getattr(transition.boundary, "decision_origin", None) == PADDING_ORIGIN
+                and plan.outgoing.start_offset
+                < plan.incoming.start_offset
+                < plan.outgoing.end_offset
+            )
+            else None
+        )
         path, recovered = self._write_or_recover(
             plan.outgoing,
             safe_track_stem(
                 filename_title(transition.outgoing.label or "segment", self._metadata_order)
             ),
+            **({"recovery_only": True} if recovery_only else {}),
         )
 
         ledger.record_published(
@@ -314,6 +346,8 @@ class SessionOutputWriter:
                 plan.outgoing.start_offset < ledger.covered_end
                 and plan.outgoing.start_offset == getattr(self, "_pending_overlap_start", None)
             ),
+            padding_overlap=(authorized_padding and plan.outgoing.end_offset <= covered_before),
+            padding_start=padding_start,
         )
 
         unowned_path: Path | None = None
@@ -324,11 +358,16 @@ class SessionOutputWriter:
                 f"unowned-{plan.unowned.start_offset:012d}-{plan.unowned.end_offset:012d}",
                 unowned=True,
             )
+            unowned_padding_overlap = (
+                authorized_padding and plan.unowned.start_offset < covered_before
+            )
             ledger.record_published(
                 kind="recovery" if unowned_recovered else "unowned",
                 start=plan.unowned.start_offset,
                 end=plan.unowned.end_offset,
                 path=unowned_path,
+                declared_overlap=unowned_padding_overlap,
+                padding_overlap=unowned_padding_overlap,
             )
             callback = getattr(self, "_on_unowned_written", None)
             if callback is not None and not unowned_recovered:
@@ -342,6 +381,8 @@ class SessionOutputWriter:
 
         # Validate the exact source-byte disposition before allowing discard.
         expected_end = max(plan.outgoing.end_offset, plan.incoming.start_offset)
+        if authorized_padding:
+            expected_end = max(expected_end, covered_before)
         if ledger.covered_end != expected_end:
             raise CoverageError(
                 f"coverage gap or mismatch: published through "
@@ -364,11 +405,22 @@ class SessionOutputWriter:
                 )
             )
 
-        # Only a previously resolved crossfade may authorize overlap
-        # at the beginning of the following outgoing segment.
+        # Propagate padding authority across short titles, but never
+        # beyond the bytes that were actually included in a padded track.
+        padding_end = pending_padding_end if authorized_padding else None
+        if padding_start is not None:
+            padding_end = max(padding_end or 0, plan.outgoing.end_offset)
+        self._pending_padding_end = (
+            padding_end
+            if padding_end is not None and plan.incoming.start_offset < padding_end
+            else None
+        )
         self._pending_overlap_start = (
             plan.incoming.start_offset
-            if plan.incoming.start_offset < plan.outgoing.end_offset
+            if (
+                plan.incoming.start_offset < plan.outgoing.end_offset
+                or self._pending_padding_end is not None
+            )
             else None
         )
 
@@ -381,9 +433,12 @@ class SessionOutputWriter:
             recovered=recovered,
         )
 
-    def write_transition(self, transition: TrackTransition) -> WrittenTrack:
+    def write_transition(
+        self, transition: TrackTransition, *, recovery_only: bool = False
+    ) -> WrittenTrack:
         written = self.write_segment_transition(
             transition.as_segment_transition(),
+            **({"recovery_only": True} if recovery_only else {}),
         )
 
         return WrittenTrack(

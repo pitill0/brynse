@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -30,6 +32,7 @@ from brynse.matching import (
     TemporalSplitAligner,
     TemporalSplitPolicy,
 )
+from brynse.membership_shadow import observe_exclusion_evidence
 from brynse.models import (
     AcousticBoundaryCandidate,
     BoundaryCandidate,
@@ -45,6 +48,7 @@ from brynse.multisignal import (
     MultiSignalCandidateResolver,
     MultiSignalTemporalResolver,
 )
+from brynse.padding_refinement import refine_padding
 from brynse.pcm_boundary import (
     PcmBoundaryObservation,
     PcmBoundaryVerifier,
@@ -76,6 +80,7 @@ from brynse.transition_specialists import (
     RoutedTransitionResolver,
     TransitionSpecialistInput,
 )
+from brynse.uncertain_padding import PADDING_ORIGIN, protect_exclusion
 
 
 @dataclass(frozen=True)
@@ -454,6 +459,69 @@ class MultiSignalAcousticCandidateResolver:
             if verified_gap is not None:
                 temporal = verified_gap
                 decision_origin = "pcm_silence_verifier"
+
+        # Opt-in diagnostics only. Shadow observation has no
+        # authority over temporal decisions or publication.
+        if (
+            (
+                os.environ.get("BRYNSE_MEMBERSHIP_SHADOW") == "1"
+                or os.environ.get("BRYNSE_UNCERTAIN_PAD") == "1"
+            )
+            and isinstance(pcm16, DecodedPcm)
+            and temporal.kind is TemporalSplitKind.EXCLUSION
+        ):
+            try:
+                membership, membership_evidence = observe_exclusion_evidence(
+                    pcm=pcm16,
+                    origin=window.start_time_seconds,
+                    reference=candidate.time_seconds,
+                    outgoing_end=temporal.outgoing_end_seconds,
+                    incoming_start=temporal.incoming_start_seconds,
+                )
+                logging.getLogger(__name__).info(
+                    "MEMBERSHIP_SHADOW reference=%r "
+                    "outgoing=%r incoming=%r origin=%s "
+                    "assessment=%r",
+                    candidate.time_seconds,
+                    temporal.outgoing_end_seconds,
+                    temporal.incoming_start_seconds,
+                    decision_origin,
+                    membership,
+                )
+                if os.environ.get("BRYNSE_UNCERTAIN_PAD") == "1":
+                    protected = protect_exclusion(
+                        decision=temporal,
+                        assessment=membership,
+                        decision_origin=decision_origin,
+                    )
+                    if protected is not temporal:
+                        logging.getLogger(__name__).info(
+                            "UNCERTAIN_PAD reference=%s outgoing=%s incoming=%s",
+                            candidate.time_seconds,
+                            temporal.outgoing_end_seconds,
+                            temporal.incoming_start_seconds,
+                        )
+                        if os.environ.get("BRYNSE_REFINED_PAD") == "1":
+                            refined = refine_padding(
+                                decision=protected, evidence=membership_evidence
+                            )
+                            if refined is not protected:
+                                logging.getLogger(__name__).info(
+                                    "REFINED_PAD reference=%s old=%s/%s new=%s/%s",
+                                    candidate.time_seconds,
+                                    protected.incoming_start_seconds,
+                                    protected.outgoing_end_seconds,
+                                    refined.incoming_start_seconds,
+                                    refined.outgoing_end_seconds,
+                                )
+                            protected = refined
+                        temporal = protected
+                        decision_origin = PADDING_ORIGIN
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "MEMBERSHIP_SHADOW_ERROR reference=%r",
+                    candidate.time_seconds,
+                )
 
         pcm_boundary_scan: tuple[PcmBoundaryObservation, ...] = ()
 

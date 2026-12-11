@@ -27,6 +27,8 @@ class PublishedRange:
     end: int
     path: Path
     declared_overlap: bool = False
+    padding_overlap: bool = False
+    padding_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,9 @@ class PublicationCoverageLedger:
 
     Ordinary published ranges must meet exactly. An explicitly declared
     overlap may begin before the existing covered endpoint, but must still
-    advance it. Retained terminal bytes are not considered published.
+    advance it unless explicitly authorized by earlier uncertainty padding.
+    Such a publication may be contained or may be an unowned region.
+    Retained terminal bytes are not considered published.
     """
 
     def __init__(self, *, start_offset: int) -> None:
@@ -78,13 +82,23 @@ class PublicationCoverageLedger:
         end: int,
         path: Path,
         declared_overlap: bool = False,
+        padding_overlap: bool = False,
+        padding_start: int | None = None,
     ) -> None:
         """Record a confirmed publication, rejecting unexplained boundaries."""
         if kind not in ("track", "unowned", "recovery"):
             raise ValueError("unknown publication kind")
         if start < 0 or end <= start:
             raise ValueError("published range must be positive")
-        if declared_overlap and kind not in ("track", "recovery"):
+        if start < self._start_offset:
+            raise CoverageError("publication precedes session start")
+        if padding_start is not None and (
+            kind not in ("track", "recovery") or not start < padding_start < end
+        ):
+            raise CoverageError("invalid published padding interval")
+        if padding_overlap and not declared_overlap:
+            raise CoverageError("padding overlap must be explicitly declared")
+        if declared_overlap and kind not in ("track", "recovery") and not padding_overlap:
             raise CoverageError("only tracks or recovered tracks may declare an overlap")
         if self._retained_tail is not None:
             raise CoverageError("publication after terminal tail declaration")
@@ -97,8 +111,16 @@ class PublicationCoverageLedger:
                 raise CoverageError(f"undeclared overlap [{start}, {self._covered_end})")
             if not self._published:
                 raise CoverageError("overlap without preceding publication")
-            if end <= self._covered_end:
+            if end <= self._covered_end and not padding_overlap:
                 raise CoverageError("declared overlap must extend published coverage")
+
+        if padding_overlap and not any(
+            item.padding_start is not None
+            and item.padding_start <= start
+            and item.end == self._covered_end
+            for item in self._published
+        ):
+            raise CoverageError("overlap is not covered by an earlier published padding interval")
 
         if declared_overlap and start == self._covered_end:
             raise CoverageError("declared overlap has no overlapping bytes")
@@ -126,9 +148,11 @@ class PublicationCoverageLedger:
                 end=end,
                 path=path,
                 declared_overlap=declared_overlap,
+                padding_overlap=padding_overlap,
+                padding_start=padding_start,
             )
         )
-        self._covered_end = end
+        self._covered_end = max(self._covered_end, end)
 
     def declare_retained_tail(self, *, start: int, end: int) -> None:
         """Declare exactly the unpublished remainder, without hiding gaps."""

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+import pytest
 
 from brynse.integrations.radio.models import (
     BoundaryMatch,
@@ -10,7 +12,8 @@ from brynse.integrations.radio.models import (
     TrackCandidate,
 )
 from brynse.integrations.radio.orchestrator import BoundaryResolution
-from brynse.integrations.radio.session import RippingSession
+from brynse.integrations.radio.runner import _prepare_uncertain_publication
+from brynse.integrations.radio.session import RippingSession, TrackTransition
 from brynse.models import (
     AcousticBoundaryCandidate,
     BoundaryRelation,
@@ -577,3 +580,114 @@ def test_unresolved_queued_title_is_not_discarded() -> None:
         (first, short),
         (short, third),
     ]
+
+
+@pytest.mark.parametrize(
+    "origin", [None, "router:fade", "router:interstitial", "pcm_silence_verifier"]
+)
+def test_exclusion_gate_preserves_residual_aligned_exclusion(monkeypatch, origin) -> None:
+    monkeypatch.setenv("BRYNSE_EXCLUSION_GATE", "pad")
+    first = _track("Artist - First", 1000, 10.0)
+    second = _track("Artist - Second", 3000, 22.0)
+    boundary = replace(
+        _boundary(second),
+        temporal=TemporalSplitDecision(
+            kind=TemporalSplitKind.EXCLUSION,
+            outgoing_end_seconds=20.0,
+            incoming_start_seconds=22.0,
+        ),
+        split=SplitDecision(kind=SplitKind.EXCLUSION, outgoing_end=2000, incoming_start=3000),
+        decision_origin=origin,
+    )
+    session = RippingSession(
+        ingestor=_Ingestor(
+            [_ingest_event(first.title, 1000, 10.0), _ingest_event(second.title, 3000, 22.0)]
+        ),
+        metadata_tracker=_MetadataTracker([((), (first,)), ((), (second,))]),
+        orchestrator=_Orchestrator([boundary]),
+    )
+    session.feed(b"one")
+    logical = session.feed(b"two").transitions[0]
+    assert logical.boundary is boundary
+    transition = _prepare_uncertain_publication(logical, enabled=True)
+    assert transition.boundary.decision_origin == "uncertain_membership_pad"
+    assert transition.boundary.split == SplitDecision(
+        kind=SplitKind.CROSSFADE, incoming_start=2000, outgoing_end=3000
+    )
+    assert transition.boundary.temporal == TemporalSplitDecision(
+        kind=TemporalSplitKind.CROSSFADE, incoming_start_seconds=20.0, outgoing_end_seconds=22.0
+    )
+    assert boundary.split.kind is SplitKind.EXCLUSION
+
+
+def test_exclusion_gate_preserves_semantic_bridge(monkeypatch) -> None:
+    monkeypatch.setenv("BRYNSE_EXCLUSION_GATE", "pad")
+    first = _track("Artist - First", 1000, 10.0)
+    second = _track("Artist - Second", 3000, 22.0)
+    transient = MetadataSemanticDecision(
+        title="Short break",
+        kind=SplitKind.NO_BOUNDARY,
+        start_offset=2000,
+        start_time_seconds=20.0,
+        lifetime_seconds=2.0,
+    )
+    session = RippingSession(
+        ingestor=_Ingestor(
+            [
+                _ingest_event(first.title, 1000, 10.0),
+                _ingest_event("Short break", 2000, 20.0),
+                _ingest_event(second.title, 3000, 22.0),
+            ]
+        ),
+        metadata_tracker=_MetadataTracker([((), (first,)), ((transient,), ()), ((), (second,))]),
+        orchestrator=_Orchestrator([]),
+        transient_exclusion_policy=lambda _: True,
+        split_aligner=_SplitAligner(
+            SplitDecision(kind=SplitKind.EXCLUSION, outgoing_end=2000, incoming_start=3000)
+        ),
+    )
+    session.feed(b"one")
+    session.feed(b"two")
+    logical = session.feed(b"three").transitions[0]
+    assert logical.boundary.split.kind is SplitKind.EXCLUSION
+    boundary = _prepare_uncertain_publication(logical, enabled=True).boundary
+    assert boundary.split == SplitDecision(
+        kind=SplitKind.CROSSFADE, incoming_start=2000, outgoing_end=3000
+    )
+    assert boundary.decision_origin == "uncertain_membership_pad"
+
+
+@pytest.mark.parametrize("kind", [SplitKind.HARD_CUT, SplitKind.CROSSFADE])
+def test_exclusion_gate_leaves_other_decisions_unchanged(monkeypatch, kind) -> None:
+    monkeypatch.setenv("BRYNSE_EXCLUSION_GATE", "pad")
+    track = _track("Artist - Second", 3000, 22.0)
+    boundary = _boundary(track)
+    if kind is SplitKind.CROSSFADE:
+        boundary = replace(
+            boundary,
+            temporal=TemporalSplitDecision(
+                kind=TemporalSplitKind.CROSSFADE,
+                incoming_start_seconds=20.0,
+                outgoing_end_seconds=22.0,
+            ),
+            split=SplitDecision(kind=kind, incoming_start=2000, outgoing_end=3000),
+            decision_origin="router:fade",
+        )
+    else:
+        boundary = replace(boundary, decision_origin="experimental_membership_cut")
+    transition = TrackTransition(outgoing=track, incoming=track, boundary=boundary)
+    assert _prepare_uncertain_publication(transition, enabled=True) is transition
+
+
+def test_exclusion_gate_is_opt_in(monkeypatch) -> None:
+    monkeypatch.delenv("BRYNSE_EXCLUSION_GATE", raising=False)
+    track = _track("Artist - Second", 3000, 22.0)
+    boundary = replace(
+        _boundary(track),
+        temporal=TemporalSplitDecision(
+            kind=TemporalSplitKind.EXCLUSION, outgoing_end_seconds=20.0, incoming_start_seconds=22.0
+        ),
+        split=SplitDecision(kind=SplitKind.EXCLUSION, outgoing_end=2000, incoming_start=3000),
+    )
+    transition = TrackTransition(outgoing=track, incoming=track, boundary=boundary)
+    assert _prepare_uncertain_publication(transition, enabled=False) is transition
