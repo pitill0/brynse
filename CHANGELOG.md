@@ -1,8 +1,11 @@
-# Brynse 0.1.4 — release candidate notes (not published)
+# Brynse 0.1.5 — 2026-12-13
+
+The existing 0.1.4 tag (2026-11-16) is superseded; it contained the
+attribution defect diagnosed in the independent audit. That tag is preserved.
 
 ## Scope
 
-0.1.4 is primarily a conservation, recovery and reliability release. The default
+0.1.5 is primarily a conservation, recovery and reliability release. The default
 radio ownership policy remains the conventional router. On the tested 084 and
 historical cases, default attribution did not improve relative to the
 `d08b258` preintegration baseline. This is not a claim of improved default
@@ -18,7 +21,11 @@ song separation compared with 0.1.3.
 - The isolated B1 candidate passed the public suite with FFmpeg 5.1, 6.1,
   7.1 and 9.x (1,576 passing tests per version). The later 176 candidate passed
   the complete native public/private suites and two equivalence replays. The
-  final merged source must still pass the permanent CI matrix.
+  audited merged source passed [Brynse CI](https://github.com/pitill0/brynse/actions/runs/49135591852)
+  and the [permanent FFmpeg matrix](https://github.com/pitill0/brynse/actions/runs/49135591888)
+  on GitHub (commit `45812c5`). The version-only release revision must also
+  pass both workflows before tagging; its run links will be recorded in the
+  published release notes.
 - Experimental behavior is explicit, validated and logged. Ambient research
   environment settings do not activate the default runner; external speech
   executable selection was removed from the distribution path.
@@ -61,6 +68,9 @@ integrated after three equivalent no-gain pilots.
   MP3 and AAC, with default configuration and FFmpeg 9.1. Both passed ledger
   and packet/raw recovery conservation, requested stop and memory checks.
   14/15 receipts and 19/17 metadata changes were recorded respectively.
-  This is a reduced soak, not the six-hour soak requested by the auditor.
-- Final Git provenance, final CI and independent acceptance remain release
-  gates. These notes do not authorize a tag or publication.
+  This reduced soak was accepted by the independent auditor for this release.
+  A six-hour soak remains planned before 0.1.6.
+- Independent audit 196 accepted the conservation scope and the experimental
+  limitations. Publication remains conditional on version-only changes, green
+  GitHub CI and an annotated tag from main. The Gitea FFmpeg job is affected
+  by runner infrastructure limitations; GitHub is the authoritative matrix.
