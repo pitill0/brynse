@@ -153,6 +153,7 @@ class SegmentFileWriter:
     _EXTENSIONS = {
         "mp3": ".mp3",
         "aac": ".aac",
+        "mp3-recovery": ".bin",
     }
 
     def extension_for_codec(self, codec: str) -> str:
@@ -230,32 +231,17 @@ class SegmentFinalizeError(RuntimeError):
 
 
 class SegmentRemuxError(SegmentFinalizeError):
-    """FFmpeg rejected the encoded segment or produced no output."""
+    """FFmpeg exited unsuccessfully or produced no output; raw recovery is possible."""
 
 
 def _remux_failure(codec: str, returncode: int, error: str) -> SegmentFinalizeError:
-    """Recover only recognized input rejection; unknown process failures stay fatal."""
-    import re
+    """Classify process completion without interpreting version-specific stderr.
 
-    lines = [
-        re.sub(r"^\[[^\]\n]+ @ 0x[0-9a-fA-F]+\]\s*", "", line.strip())
-        for line in error.splitlines()
-        if line.strip()
-    ]
-    input_rejection = False
-    for line in lines:
-        if line in (
-            "Failed to find two consecutive MPEG audio frames.",
-            "Error opening input: Invalid data found when processing input",
-            "pipe:0: Invalid data found when processing input",
-            "Error opening input files: Invalid data found when processing input",
-        ) or re.fullmatch(r"Invalid frame size \(\d+\): Could not seek to \d+\.", line):
-            input_rejection = True
-        elif line != "Error opening input file pipe:0.":
-            input_rejection = False
-            break
+    Positive exits permit the radio writer to try durable raw recovery. Signals
+    remain fatal; launch, timeout and storage exceptions are handled separately.
+    """
     message = f"FFmpeg {codec} finalization failed with exit code {returncode}: {error}"
-    if returncode > 0 and input_rejection:
+    if returncode > 0:
         return SegmentRemuxError(message)
     return SegmentFinalizeError(message)
 
@@ -982,7 +968,8 @@ class SegmentOutputService:
 
         # A tiny exclusion may contain fewer than the two MP3 frames that
         # FFmpeg requires for standalone remuxing. Keep the original encoded
-        # bytes as an explicitly unowned artifact, without a lossy retry.
+        # bytes as a binary recovery artifact, without a lossy retry or
+        # a claim of standalone playback.
         if preserve_short_unowned and normalized == "mp3" and segment_bytes < 4096:
             raw = self._encoded_writer.write_range(
                 source=source,
@@ -991,7 +978,7 @@ class SegmentOutputService:
             return self._file_writer.write(
                 directory=directory,
                 stem=stem,
-                codec="mp3",
+                codec="mp3-recovery",
                 data=raw,
             )
 

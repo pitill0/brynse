@@ -1,4 +1,4 @@
-"""Recognized content errors are recoverable; operational failures are not."""
+"""Process status, not diagnostic text, governs raw recovery eligibility."""
 
 import shutil
 import subprocess
@@ -22,23 +22,29 @@ _REJECTED = (
 )
 
 
+@pytest.mark.parametrize("codec", ["MP3", "AAC"])
 @pytest.mark.parametrize("code", [1, 183, 234])
-def test_known_input_rejection(code: int) -> None:
-    assert isinstance(_remux_failure("MP3", code, _REJECTED), SegmentRemuxError)
-
-
 @pytest.mark.parametrize(
-    ("code", "diagnostic"),
+    "diagnostic",
     [
-        (-9, _REJECTED),
-        (1, "No space left on device"),
-        (1, "Permission denied"),
-        (1, "Unknown encoder"),
-        (1, ""),
-        (1, _REJECTED + "\nError writing trailer: Input/output error"),
+        _REJECTED,
+        "Error opening input: Invalid argument",
+        "No space left on device",
+        "Permission denied",
+        "Unknown encoder",
+        "",
+        _REJECTED + "\nError writing trailer: Input/output error",
     ],
 )
-def test_unknown_or_operational_failure_is_fatal(code: int, diagnostic: str) -> None:
+def test_positive_exit_permits_raw_recovery(codec: str, code: int, diagnostic: str) -> None:
+    error = _remux_failure(codec, code, diagnostic)
+    assert isinstance(error, SegmentRemuxError)
+    assert diagnostic in str(error)
+
+
+@pytest.mark.parametrize("code", [-9, -15, 0])
+@pytest.mark.parametrize("diagnostic", [_REJECTED, "Error opening input: Invalid argument", ""])
+def test_nonpositive_failure_is_fatal(code: int, diagnostic: str) -> None:
     assert type(_remux_failure("MP3", code, diagnostic)) is SegmentFinalizeError
 
 

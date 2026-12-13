@@ -311,3 +311,91 @@ def test_remux_recovery_failure_blocks_advancement(tmp_path: Path) -> None:
         writer.write_segment_transition(transition(400, 500))
     assert writer.retained_start_offset == 100
     assert writer.publication_coverage.covered_end == 100
+
+
+def test_uncertain_padding_publishes_declared_overlap(
+    tmp_path: Path,
+) -> None:
+    from brynse.uncertain_padding import PADDING_ORIGIN
+
+    service = RecordingOutputService()
+    writer = make_writer(service)
+    writer._directory = tmp_path
+
+    padded = transition(500, 400)
+    padded.boundary.split.kind = SplitKind.CROSSFADE
+    padded.boundary.decision_origin = PADDING_ORIGIN
+
+    writer.write_segment_transition(padded)
+
+    assert [call[1:] for call in service.calls] == [(100, 500)]
+
+    assert writer.retained_start_offset == 400
+    assert writer._pending_overlap_start == 400
+
+    following = transition(800, 800)
+    following.outgoing.label = "Song B"
+
+    writer.write_segment_transition(following)
+
+    assert [call[1:] for call in service.calls] == [
+        (100, 500),
+        (400, 800),
+    ]
+
+    ledger = writer.publication_coverage
+
+    assert ledger is not None
+    assert ledger.published[-1].declared_overlap
+    assert writer.retained_start_offset == 800
+
+    ledger.verify_complete(end_offset=800)
+
+
+@pytest.mark.parametrize("gap_end", [650, 700, 750])
+def test_padding_can_cover_successive_short_titles_and_exclusion(
+    tmp_path: Path, gap_end: int
+) -> None:
+    from brynse.uncertain_padding import PADDING_ORIGIN
+
+    service = RecordingOutputService()
+    writer = make_writer(service)
+    writer._directory = tmp_path
+    first = transition(700, 400)
+    first.boundary.split.kind = SplitKind.CROSSFADE
+    first.boundary.decision_origin = PADDING_ORIGIN
+    writer.write_segment_transition(first)
+
+    second = transition(500, 500)
+    second.outgoing.label = "Song B"
+    writer.write_segment_transition(second)
+    ledger = writer.publication_coverage
+    assert ledger is not None
+    assert ledger.covered_end == 700
+    assert writer.retained_start_offset == 500
+    assert ledger.published[-1].padding_overlap
+
+    third = transition(600, gap_end)
+    third.outgoing.label = "Song C"
+    writer.write_segment_transition(third)
+    assert ledger.covered_end == max(700, gap_end)
+    assert writer.retained_start_offset == gap_end
+    assert ledger.published[-1].kind == "unowned"
+    assert ledger.published[-1].padding_overlap
+    assert ledger.published[-2].padding_overlap
+
+    fourth = transition(900, 900)
+    fourth.outgoing.label = "Song D"
+    writer.write_segment_transition(fourth)
+    assert writer.retained_start_offset == 900
+    assert writer._pending_padding_end is None
+    assert ledger.published[-1].declared_overlap == (gap_end < 700)
+    assert not ledger.published[-1].padding_overlap
+    ledger.verify_complete(end_offset=900)
+    assert [call[1:] for call in service.calls] == [
+        (100, 700),
+        (400, 500),
+        (500, 600),
+        (600, gap_end),
+        (gap_end, 900),
+    ]

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from brynse.experimental_profile import ExperimentalProfile
 from brynse.integrations.radio.cli import _routing_trace_record
 from brynse.integrations.radio.models import TimedMetadataEvent
 from brynse.integrations.radio.runner import (
@@ -308,10 +309,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default="ffmpeg",
         help="FFmpeg binary used by the normal acoustic pipeline",
     )
+    parser.add_argument(
+        "--experimental-profile",
+        type=Path,
+        help="Explicit experimental JSON profile used for replay",
+    )
     return parser
 
 
 def _run(args: argparse.Namespace) -> int:
+    profile = None
+    if getattr(args, "experimental_profile", None) is not None:
+        try:
+            profile = ExperimentalProfile.load(args.experimental_profile)
+        except (OSError, ValueError) as exc:
+            raise ReplaySessionError(f"invalid experimental profile: {exc}") from exc
     session = load_replay_session(args.session)
 
     captured_events = load_captured_events(session)
@@ -359,6 +371,7 @@ def _run(args: argparse.Namespace) -> int:
             transient_exclusion=(session.transient_exclusion),
             autonomous_boundaries=(session.autonomous_boundaries),
             session_capture_directory=None,
+            experimental_profile=profile,
         ),
         stream_opener=lambda _url: open_replay_source(session),
     )

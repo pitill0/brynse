@@ -224,3 +224,37 @@ def test_json_recovery_link_reconciles_safely(tmp_path: Path) -> None:
     assert report.retained == ()
     assert published.read_text() == '{"ok":true}'
     assert not recovery.exists()
+
+
+def test_terminal_receipt_preserves_padding_authority(tmp_path: Path) -> None:
+    from brynse.publication_coverage import PublicationCoverageLedger
+
+    first = tmp_path / "first.mp3"
+    second = tmp_path / "second.mp3"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    ledger = PublicationCoverageLedger(start_offset=0)
+    ledger.record_published(kind="track", start=0, end=700, path=first, padding_start=400)
+    ledger.record_published(
+        kind="track",
+        start=400,
+        end=500,
+        path=second,
+        declared_overlap=True,
+        padding_overlap=True,
+    )
+    path = provenance.publish_terminal_provenance(
+        ledger=ledger,
+        directory=tmp_path,
+        session_id=SESSION_ID,
+        source_id="source",
+        spool_start=500,
+        spool_end=700,
+        spool_paths=(),
+    )
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["published"][0]["padding_start_offset"] == 400
+    assert record["published"][1]["padding_overlap"] is True
+    assert record["published"][1]["declared_overlap"] is True
+    assert record["source_end_offset"] == 700
+    assert record["retained_tail"] is None
