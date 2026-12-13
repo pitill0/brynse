@@ -11,11 +11,17 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from brynse.acoustic import AcousticWindowExtractor, FfmpegAcousticDecoder
 from brynse.autonomous_promotion import AutonomousBoundaryPromoter
+from brynse.experimental_profile import (
+    ExperimentalProfile,
+    experimental_settings,
+    use_experimental_profile,
+)
 from brynse.incoming_refinement import (
     IncomingObservationCallback,
     build_incoming_boundary_pipeline,
@@ -23,6 +29,7 @@ from brynse.incoming_refinement import (
 from brynse.integrations.radio.autonomous import AutonomousSegmentState
 from brynse.integrations.radio.capture import RadioSessionCapture
 from brynse.integrations.radio.codec_probe import probe_stream_codec
+from brynse.integrations.radio.membership_context import LiveMembershipContextObserver
 from brynse.integrations.radio.metadata import MetadataSemanticTracker
 from brynse.integrations.radio.metadata_order import (
     MetadataOrder,
@@ -42,6 +49,7 @@ from brynse.integrations.radio.session_output import (
     WrittenTrack,
     WrittenUnownedRegion,
 )
+from brynse.integrations.radio.station_shadow import StationShadow
 from brynse.integrations.radio.transient import ConservativeTransientExclusionPolicy
 from brynse.live_shadow import LiveShadowBoundaryObserver
 from brynse.models import (
@@ -55,9 +63,12 @@ from brynse.orchestrator import (
     MultiSignalAcousticCandidateResolver,
     TransitionRoutingObservation,
 )
+from brynse.ownership import OwnershipResolver
+from brynse.recurrence_authority import RECURRENCE_INSERT_ORIGIN, recurrence_authority_enabled
 from brynse.shadow import ShadowBoundaryAnalysis
 from brynse.source import BinaryIOStreamSource, StreamSource
 from brynse.streaming_spool import StreamingSpool, create_safe_streaming_spool
+from brynse.uncertain_padding import PADDING_ORIGIN
 
 _LOG = logging.getLogger(__name__)
 
@@ -135,6 +146,14 @@ class RippingRunConfig:
     autonomous_boundaries: bool = False
     session_capture_directory: Path | None = None
     metadata_order: MetadataOrder = "auto"
+    ownership: Literal["legacy", "membership"] = "legacy"
+    experimental_profile: ExperimentalProfile | None = None
+
+    @property
+    def effective_ownership(self) -> Literal["legacy", "membership"]:
+        if self.experimental_profile is not None:
+            return self.experimental_profile.ownership
+        return self.ownership
 
 
 @dataclass(frozen=True)
@@ -158,11 +177,87 @@ RoutingObservationCallback = Callable[[TransitionRoutingObservation], None]
 ShadowObserverFactory = Callable[[str], LiveShadowBoundaryObserver]
 
 
+def _can_write_semantic_transition(
+    *,
+    output_writer: SessionOutputWriter,
+    outgoing_end: int,
+    incoming_start: int,
+    logical_start_offset: int | None = None,
+) -> bool:
+    """Require advancement of the logical title, not merely its padded bytes."""
+    if logical_start_offset is not None and (
+        outgoing_end <= logical_start_offset or incoming_start <= logical_start_offset
+    ):
+        return False
+    return output_writer.can_write_transition(
+        outgoing_end=outgoing_end, incoming_start=incoming_start
+    )
+
+
+def _logical_retained_start(transition: TrackTransition) -> int:
+    """Mirror the unpadded writer's retained start, including genuine mixtures."""
+    boundary = transition.boundary
+    split = boundary.split
+    offset = (
+        split.outgoing_end
+        if split.kind is SplitKind.CROSSFADE and boundary.decision_origin != PADDING_ORIGIN
+        else split.incoming_start
+    )
+    if offset is None:
+        raise ValueError("accepted logical transition requires an aligned incoming offset")
+    return offset
+
+
+def _prepare_uncertain_publication(
+    transition: TrackTransition, *, enabled: bool
+) -> TrackTransition:
+    """Apply experimental PAD only to an accepted logical exclusion.
+
+    This is a physical publication choice, not a new acoustic hypothesis.
+    In particular, stale exclusions must be recovered or rejected before
+    this operation so their original decision origin is never lost.
+    """
+    if not enabled or transition.boundary.split.kind is not SplitKind.EXCLUSION:
+        return transition
+    boundary = transition.boundary
+    if boundary.decision_origin == RECURRENCE_INSERT_ORIGIN and recurrence_authority_enabled():
+        return transition
+    start = boundary.split.outgoing_end
+    end = boundary.split.incoming_start
+    if start is None or end is None or start >= end:
+        raise ValueError("exclusion gate requires ordered aligned offsets")
+    temporal = boundary.temporal
+    if temporal.kind is not TemporalSplitKind.EXCLUSION:
+        raise ValueError("exclusion gate requires consistent temporal decision")
+    padded = replace(
+        boundary,
+        temporal=TemporalSplitDecision(
+            kind=TemporalSplitKind.CROSSFADE,
+            incoming_start_seconds=temporal.outgoing_end_seconds,
+            outgoing_end_seconds=temporal.incoming_start_seconds,
+        ),
+        split=SplitDecision(
+            kind=SplitKind.CROSSFADE,
+            incoming_start=start,
+            outgoing_end=end,
+        ),
+        decision_origin=PADDING_ORIGIN,
+    )
+    _LOG.info(
+        "EXCLUSION_GATE_PAD original_origin=%r start=%d end=%d",
+        boundary.decision_origin,
+        start,
+        end,
+    )
+    return replace(transition, boundary=padded)
+
+
 def _recover_stale_semantic_transition(
     transition: TrackTransition,
     *,
     ingestor: RippingStreamIngestor,
     output_writer: SessionOutputWriter,
+    logical_start_offset: int | None = None,
 ) -> TrackTransition | None:
     """Publish a stale acoustic decision at the next valid semantic frame.
 
@@ -175,7 +270,12 @@ def _recover_stale_semantic_transition(
         return None
 
     offset = frame.offset
-    if not output_writer.can_write_transition(outgoing_end=offset, incoming_start=offset):
+    if not _can_write_semantic_transition(
+        output_writer=output_writer,
+        outgoing_end=offset,
+        incoming_start=offset,
+        logical_start_offset=logical_start_offset,
+    ):
         return None
 
     semantic_time = frame.time_seconds
@@ -309,6 +409,21 @@ class RippingRunner:
             resolve_metadata_order(config.url, config.metadata_order)
         except ValueError as exc:
             raise RippingRunError(str(exc)) from exc
+        if (
+            config.experimental_profile is not None
+            and config.ownership == "membership"
+            and config.experimental_profile.ownership != "membership"
+        ):
+            raise RippingRunError("conflicting ownership profiles")
+        if config.ownership not in {"legacy", "membership"}:
+            raise RippingRunError("invalid ownership profile")
+        if config.effective_ownership == "membership":
+            if config.autonomous_boundaries:
+                raise RippingRunError(
+                    "ownership trial and autonomous boundaries cannot be combined"
+                )
+            if config.experimental_profile is not None and config.experimental_profile.settings:
+                raise RippingRunError("ownership trial cannot combine experimental settings")
         if config.metadata_threshold_seconds <= 0:
             raise RippingRunError("metadata threshold must be greater than zero")
         if not config.ffmpeg_binary.strip():
@@ -362,8 +477,60 @@ class RippingRunner:
         on_routing_observation: RoutingObservationCallback | None = None,
     ) -> RippingRunResult:
         """Run until EOF or stop() is requested."""
+        config = self._config
+        if config.experimental_profile is not None or config.effective_ownership == "membership":
+            _LOG.warning(
+                "EXPERIMENTAL_PROFILE ownership=%s settings=%s",
+                config.effective_ownership,
+                ",".join(sorted(config.experimental_profile.settings))
+                if config.experimental_profile
+                else "none",
+            )
+        with use_experimental_profile(config.experimental_profile):
+            return self._run_with_profile(
+                on_started=on_started,
+                on_metadata=on_metadata,
+                on_track_written=on_track_written,
+                on_unowned_written=on_unowned_written,
+                on_segment_written=on_segment_written,
+                on_shadow_analysis=on_shadow_analysis,
+                on_incoming_observation=on_incoming_observation,
+                on_routing_observation=on_routing_observation,
+            )
+
+    def _run_with_profile(
+        self,
+        *,
+        on_started: StartedCallback | None = None,
+        on_metadata: MetadataCallback | None = None,
+        on_track_written: TrackCallback | None = None,
+        on_unowned_written: UnownedCallback | None = None,
+        on_segment_written: SegmentCallback | None = None,
+        on_shadow_analysis: ShadowCallback | None = None,
+        on_incoming_observation: IncomingObservationCallback | None = None,
+        on_routing_observation: RoutingObservationCallback | None = None,
+    ) -> RippingRunResult:
         self._validate_config()
         config = self._config
+        settings = experimental_settings()
+        preserve_uncertain_exclusions = settings.get("BRYNSE_EXCLUSION_GATE") == "pad"
+        if preserve_uncertain_exclusions and (
+            config.autonomous_boundaries or settings.get("BRYNSE_UNCERTAIN_PAD") == "1"
+        ):
+            raise RippingRunError(
+                "experimental exclusion gate requires semantic-only publication without legacy PAD"
+            )
+        station_pair_publication = settings.get("BRYNSE_STATION_PAIR_PUBLICATION") == "1"
+        if station_pair_publication and (
+            config.autonomous_boundaries
+            or config.transient_exclusion
+            or preserve_uncertain_exclusions
+            or settings.get("BRYNSE_UNCERTAIN_PAD") == "1"
+            or settings.get("BRYNSE_BOUNDARY_SHADOW") != "1"
+            or settings.get("BRYNSE_BOUNDARY_SETTLE") != "42"
+            or not settings.get("BRYNSE_STATION_SHADOW_DIR")
+        ):
+            raise RippingRunError("station pair publication requires isolated semantic mode")
         from brynse._recoverable_publication import (
             _ACTIVE_OUTPUT_IDENTITY,
             OutputDirectoryIdentity,
@@ -489,6 +656,35 @@ class RippingRunner:
             transient_policy = (
                 ConservativeTransientExclusionPolicy() if config.transient_exclusion else None
             )
+            membership_enabled = settings.get("BRYNSE_BOUNDARY_SHADOW") == "1"
+            membership_authority = (
+                membership_enabled
+                and settings.get("BRYNSE_BOUNDARY_SETTLE") == "42"
+                and settings.get("BRYNSE_BOUNDARY_AUTHORITY") == "1"
+                and settings.get("BRYNSE_UNCERTAIN_PAD") != "1"
+            )
+
+            station_root = settings.get("BRYNSE_STATION_SHADOW_DIR")
+            station_shadow = (
+                StationShadow(
+                    Path(station_root),
+                    "sha256:" + sha256(config.url.encode()).hexdigest(),
+                    config.ffmpeg_binary,
+                )
+                if membership_enabled and station_root
+                else None
+            )
+
+            membership_settle = (
+                42.0
+                if membership_enabled and settings.get("BRYNSE_BOUNDARY_SETTLE") == "42"
+                else _MULTISIGNAL_ACOUSTIC_RADIUS_SECONDS
+            )
+
+            if config.effective_ownership == "membership":
+                membership_settle = 42.0
+                transient_policy = None
+
             session = RippingSession(
                 ingestor=ingestor,
                 metadata_tracker=MetadataSemanticTracker(
@@ -500,7 +696,25 @@ class RippingRunner:
                     on_routing_observation=on_routing_observation,
                 ),
                 transient_exclusion_policy=transient_policy,
-                acoustic_settle_seconds=_MULTISIGNAL_ACOUSTIC_RADIUS_SECONDS,
+                acoustic_settle_seconds=membership_settle,
+                ownership_resolver=(
+                    OwnershipResolver(ffmpeg_binary=config.ffmpeg_binary)
+                    if config.effective_ownership == "membership"
+                    else None
+                ),
+                station_pair_publication=station_pair_publication,
+                station_pair_hold_seconds=30.0 if station_pair_publication else 0.0,
+                membership_observer=(
+                    LiveMembershipContextObserver(
+                        ffmpeg_binary=config.ffmpeg_binary,
+                        authority=membership_authority,
+                        station_shadow=station_shadow,
+                        hard_cut_authority=membership_authority
+                        and settings.get("BRYNSE_HARD_CUT_AUTHORITY") == "1",
+                    )
+                    if membership_enabled
+                    else None
+                ),
             )
             self._session = session
             output_identity.verify()
@@ -509,7 +723,6 @@ class RippingRunner:
             )
             # Persist proof of each publication before writer advancement.
             # Never expose potential credentials from the station URL.
-            from hashlib import sha256
             from uuid import uuid4
 
             from brynse.publication_provenance import publish_provenance
@@ -556,6 +769,9 @@ class RippingRunner:
             if on_started is not None:
                 on_started(codec, metaint)
 
+            # Track the start of the logical segment independently of retained PAD.
+            # Never advance it for a skipped decision or a failed publication.
+            logical_start_offset: int | None = None
             pending_chunks = iter(prefetched_chunks)
             while not self._stop_event.is_set():
                 output_identity.verify()
@@ -603,16 +819,24 @@ class RippingRunner:
                     if (
                         outgoing_end is None
                         or incoming_start is None
-                        or not output_writer.can_write_transition(
+                        or not _can_write_semantic_transition(
+                            output_writer=output_writer,
                             outgoing_end=outgoing_end,
                             incoming_start=incoming_start,
+                            logical_start_offset=logical_start_offset,
                         )
                     ):
+                        if (
+                            station_pair_publication
+                            and transition.boundary.decision_origin == "station-region-pair"
+                        ):
+                            raise RippingRunError("station pair cannot advance publication safely")
                         recovered = (
                             _recover_stale_semantic_transition(
                                 transition,
                                 ingestor=ingestor,
                                 output_writer=output_writer,
+                                logical_start_offset=logical_start_offset,
                             )
                             if isinstance(transition, TrackTransition)
                             else None
@@ -639,8 +863,40 @@ class RippingRunner:
                         )
                         transition = recovered
 
+                    next_logical_start = logical_start_offset
+                    recovery_only = False
+                    if preserve_uncertain_exclusions:
+                        next_logical_start = _logical_retained_start(transition)
+                        logical_end = transition.boundary.split.outgoing_end
+                        transition = _prepare_uncertain_publication(transition, enabled=True)
+                        # Padding must not make a single MP3 frame publishable as a song.
+                        physical_start = output_writer.retained_start_offset
+                        physical_end = transition.boundary.split.outgoing_end
+                        if (
+                            codec == "mp3"
+                            and logical_start_offset is not None
+                            and logical_end is not None
+                            and (
+                                (
+                                    physical_start is not None
+                                    and physical_start < logical_start_offset
+                                )
+                                or (physical_end is not None and physical_end > logical_end)
+                            )
+                        ):
+                            recovery_only = any(
+                                frame.offset == logical_start_offset
+                                and frame.offset + frame.length == logical_end
+                                for frame in ingestor.timeline.frames
+                            )
+
                     output_identity.verify()
-                    written = output_writer.write_transition(transition)
+                    written = (
+                        output_writer.write_transition(transition, recovery_only=True)
+                        if recovery_only
+                        else output_writer.write_transition(transition)
+                    )
+                    logical_start_offset = next_logical_start
 
                     materialized_start = output_writer.retained_start_offset
                     if autonomous_state is not None and materialized_start is not None:

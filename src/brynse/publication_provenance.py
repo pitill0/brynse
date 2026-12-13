@@ -236,6 +236,12 @@ def publish_terminal_provenance(
                 "end_offset": item.end,
                 "file": item.path.name,
                 "declared_overlap": item.declared_overlap,
+                **({"padding_overlap": True} if item.padding_overlap else {}),
+                **(
+                    {"padding_start_offset": item.padding_start}
+                    if item.padding_start is not None
+                    else {}
+                ),
             }
             for item in ledger.published
         ],

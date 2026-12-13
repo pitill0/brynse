@@ -1,0 +1,47 @@
+name: FFmpeg compatibility
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:bookworm-slim
+            ffmpeg: '5.1'
+            constraints: py311
+          - image: ubuntu:24.04
+            ffmpeg: '6.1'
+            constraints: py312
+          - image: debian:trixie-slim
+            ffmpeg: '7.1'
+            constraints: py313
+    name: FFmpeg ${{ matrix.ffmpeg }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build compatibility environment
+        env:
+          BASE_IMAGE: ${{ matrix.image }}
+          CONSTRAINTS: ${{ matrix.constraints }}
+        run: |
+          context=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$context"
+          docker build --build-arg BASE_IMAGE="$BASE_IMAGE" \
+            --build-arg CONSTRAINTS="$CONSTRAINTS" \
+            -f ci/ffmpeg-compatibility.Dockerfile -t brynse-compat "$context"
+      - name: Full public suite with verified FFmpeg version
+        env:
+          EXPECTED: ${{ matrix.ffmpeg }}
+        run: |
+          docker run --rm --network none -e EXPECTED="$EXPECTED" brynse-compat

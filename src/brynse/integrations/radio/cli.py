@@ -8,6 +8,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from brynse.experimental_profile import ExperimentalProfile
 from brynse.incoming_refinement import IncomingBoundaryObservation
 from brynse.integrations.radio.models import TimedMetadataEvent
 from brynse.integrations.radio.runner import (
@@ -86,6 +87,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Capture the exact raw ICY input and resolved metadata for deterministic offline replay"
         ),
+    )
+    parser.add_argument(
+        "--experimental-profile",
+        type=Path,
+        help="Explicit experimental JSON profile; ambient BRYNSE_* settings are ignored",
     )
     return parser
 
@@ -541,6 +547,12 @@ def _routing_trace_record(
 
 def _run_stream(args: argparse.Namespace) -> int:
     _validate_args(args)
+    profile = None
+    if getattr(args, "experimental_profile", None) is not None:
+        try:
+            profile = ExperimentalProfile.load(args.experimental_profile)
+        except (OSError, ValueError) as exc:
+            raise CliError(f"invalid experimental profile: {exc}") from exc
 
     runner = RippingRunner(
         RippingRunConfig(
@@ -552,6 +564,7 @@ def _run_stream(args: argparse.Namespace) -> int:
             transient_exclusion=args.transient_exclusion,
             autonomous_boundaries=args.autonomous_boundaries,
             session_capture_directory=args.session_capture,
+            experimental_profile=profile,
         ),
         stream_opener=_open_stream,
     )

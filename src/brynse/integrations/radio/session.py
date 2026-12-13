@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from brynse.integrations.radio.membership_context import LiveMembershipContextObserver
 from brynse.integrations.radio.metadata import MetadataSemanticTracker
 from brynse.integrations.radio.models import (
     MetadataSemanticDecision,
@@ -18,7 +20,7 @@ from brynse.integrations.radio.orchestrator import (
     RippingOrchestrator,
 )
 from brynse.integrations.radio.ripping import RippingStreamIngestor
-from brynse.matching import TemporalSplitAligner
+from brynse.matching import SplitAlignmentError, TemporalSplitAligner
 from brynse.models import (
     Segment,
     SplitKind,
@@ -26,6 +28,7 @@ from brynse.models import (
     TemporalSplitKind,
 )
 from brynse.orchestrator import CandidateResolution
+from brynse.ownership import OwnershipResolver
 
 
 @dataclass(frozen=True)
@@ -76,16 +79,30 @@ class RippingSession:
         transient_exclusion_policy: Callable[[MetadataSemanticDecision], bool] | None = None,
         split_aligner: TemporalSplitAligner | None = None,
         acoustic_settle_seconds: float = 0.0,
+        membership_observer: LiveMembershipContextObserver | None = None,
+        station_pair_publication: bool = False,
+        station_pair_hold_seconds: float = 0.0,
+        ownership_resolver: OwnershipResolver | None = None,
     ) -> None:
         self._ingestor = ingestor
         self._metadata_tracker = metadata_tracker or MetadataSemanticTracker()
         self._orchestrator = orchestrator or RippingOrchestrator()
-        self._transient_exclusion_policy = transient_exclusion_policy
+        self._ownership_resolver = ownership_resolver
+        if ownership_resolver is not None and (
+            membership_observer is not None or station_pair_publication
+        ):
+            raise ValueError("ownership trial and station authority cannot be combined")
+        self._transient_exclusion_policy = (
+            transient_exclusion_policy if ownership_resolver is None else None
+        )
         if acoustic_settle_seconds < 0:
             raise ValueError("acoustic_settle_seconds must be non-negative")
 
         self._split_aligner = split_aligner or TemporalSplitAligner()
         self._acoustic_settle_seconds = acoustic_settle_seconds
+        self._membership_observer = membership_observer
+        self._station_pair_publication = station_pair_publication
+        self._station_pair_hold_seconds = station_pair_hold_seconds
         self._current_track: TrackCandidate | None = None
         self._pending_tracks: deque[TrackCandidate] = deque()
         self._pending_exclusion: MetadataSemanticDecision | None = None
@@ -129,8 +146,77 @@ class RippingSession:
             timeline=self._ingestor.timeline,
             ring_buffer=self._ingestor.ring_buffer,
         )
+        if self._ownership_resolver is not None:
+            # Preserve the recovered resolver's policy: a shared cut, never an
+            # exclusion. The existing runner remains responsible for stale cuts,
+            # encoded publication and F2 provenance.
+            following = (
+                self._pending_tracks[1].start_time_seconds
+                if len(self._pending_tracks) > 1
+                else None
+            )
+            evidence = self._ownership_resolver.resolve(
+                previous=previous.start_time_seconds,
+                reference=track.start_time_seconds,
+                following=following,
+                hypothesis=boundary.temporal if boundary is not None else None,
+                timeline=self._ingestor.timeline,
+                ring_buffer=self._ingestor.ring_buffer,
+            )
+            temporal = TemporalSplitDecision(
+                kind=TemporalSplitKind.HARD_CUT,
+                outgoing_end_seconds=evidence.cut,
+                incoming_start_seconds=evidence.cut,
+            )
+            try:
+                split = self._split_aligner.align(
+                    decision=temporal, timeline=self._ingestor.timeline
+                )
+            except SplitAlignmentError:
+                logging.getLogger(__name__).warning("OWNERSHIP_ALIGNMENT_DEFERRED")
+                return None
+            boundary = BoundaryResolution(
+                track=track,
+                match=boundary.match if boundary is not None else None,
+                relation=boundary.relation if boundary is not None else None,
+                temporal=temporal,
+                split=split,
+                decision_origin="ownership:abstain" if evidence.abstention else "ownership:cut",
+            )
+            logging.getLogger(__name__).info(
+                "OWNERSHIP reference=%s cut=%s uncertainty=%s/%s abstain=%s",
+                track.start_time_seconds,
+                evidence.cut,
+                evidence.uncertainty_start,
+                evidence.uncertainty_end,
+                evidence.abstention,
+            )
         if boundary is None:
             return None
+
+        if self._membership_observer is not None:
+            try:
+                references = [
+                    pending.start_time_seconds
+                    for pending in self._pending_tracks
+                    if pending.start_time_seconds > track.start_time_seconds
+                ]
+
+                latest = self._metadata_tracker.current_reference_seconds
+
+                if latest is not None and latest > track.start_time_seconds:
+                    references.append(latest)
+
+                boundary = self._membership_observer.observe(
+                    previous=previous,
+                    incoming=track,
+                    following=min(references) if references else None,
+                    boundary=boundary,
+                    timeline=self._ingestor.timeline,
+                    ring_buffer=self._ingestor.ring_buffer,
+                )
+            except Exception:
+                logging.getLogger(__name__).exception("LIVE_MEMBERSHIP_CALLBACK_ERROR")
 
         self._current_track = track
 
@@ -140,11 +226,53 @@ class RippingSession:
             boundary=boundary,
         )
 
+    def _try_station_pair(self) -> TrackTransition | None:
+        previous = self._current_track
+        observer = self._membership_observer
+        if previous is None or observer is None or self._pending_exclusion is not None:
+            return None
+        station_item, incoming = self._pending_tracks[0], self._pending_tracks[1]
+        try:
+            boundary = observer.resolve_station_pair(
+                previous=previous,
+                station_item=station_item,
+                incoming=incoming,
+                timeline=self._ingestor.timeline,
+                ring_buffer=self._ingestor.ring_buffer,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("STATION_PAIR_CALLBACK_ERROR")
+            return None
+        if boundary is None:
+            return None
+        self._pending_tracks.popleft()
+        self._pending_tracks.popleft()
+        self._current_track = incoming
+        return TrackTransition(outgoing=previous, incoming=incoming, boundary=boundary)
+
     def _resolve_ready_pending_tracks(self) -> tuple[TrackTransition, ...]:
         """Resolve queued titles in order; a following title closes a short one."""
         transitions: list[TrackTransition] = []
         while self._pending_tracks:
             track = self._pending_tracks[0]
+            if self._station_pair_publication and self._station_pair_hold_seconds > 0:
+                stream_end = self._stream_end_time_seconds()
+                if stream_end is None:
+                    break
+                # Wait in audio time, not wall time. A second title needs the
+                # full right-hand acoustic window before a definitive attempt.
+                delay = self._station_pair_hold_seconds
+                if len(self._pending_tracks) >= 2:
+                    delay = max(delay, 42.0)
+                if stream_end < track.start_time_seconds + delay:
+                    break
+            if self._station_pair_publication and len(self._pending_tracks) >= 2:
+                if not self._pending_track_is_ready(track):
+                    break
+                paired = self._try_station_pair()
+                if paired is not None:
+                    transitions.append(paired)
+                    continue
             if len(self._pending_tracks) == 1 and not self._pending_track_is_ready(track):
                 break
             transition = self._resolve_track_boundary(track)
